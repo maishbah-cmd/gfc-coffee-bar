@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="robots" content="noindex"><title>diag</title></head>
+<body><pre id="out" style="white-space:pre-wrap;font:14px/1.5 monospace">running…</pre>
+<script>
+(function () {
+  var out = document.getElementById('out');
+  function log(s) { out.textContent += '\n' + s; }
+  function probe(label, body) {
+    var t0 = Date.now();
+    return fetch('https://formsubmit.co/ajax/prodadr@gfc-russia.ru', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: JSON.stringify(body)
+    }).then(function (r) {
+      return r.text().then(function (t) {
+        log(label + ': ' + (Date.now() - t0) + ' ms | status ' + r.status + ' | ok ' + r.ok + ' | type ' + r.type + ' | redirected ' + r.redirected + ' | url ' + r.url + ' | body ' + t.slice(0, 400));
+      });
+    }, function (e) { log(label + ': ' + (Date.now() - t0) + ' ms | FETCH ERROR ' + e.name + ': ' + e.message); });
+  }
+  out.textContent = 'start ' + new Date().toISOString() + ' | origin ' + location.origin;
+  // _honey заполнен: FormSubmit должен отбросить заявку и не слать письмо
+  var base = { '_subject': 'diag', '_template': 'table', '_captcha': 'false', '_honey': 'bot', 'Имя': 'DIAG' };
+  var withUrl = JSON.parse(JSON.stringify(base)); withUrl._url = location.href;
+  probe('A: honeypot + _url', withUrl).then(function () { return probe('B: honeypot, без _url', base); }).then(function () { log('done'); });
+})();
+</script></body></html>
