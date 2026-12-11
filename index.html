@@ -423,6 +423,11 @@ body.lock .toast{bottom:auto;top:calc(16px + env(safe-area-inset-top))}
 .modal__sum li{padding-left:22px;position:relative}
 .modal__sum li::before{content:'';position:absolute;left:2px;top:4px;width:11px;height:6px;border-left:2.5px solid var(--green-ink);border-bottom:2.5px solid var(--green-ink);transform:rotate(-45deg)}
 
+/* Плашка «Заявка не дошла»: появляется, только если сервис отправки не принял заявку и после повторов */
+.rbar{position:fixed;left:0;right:0;bottom:24px;z-index:97;width:min(620px,calc(100% - 32px));margin:0 auto;display:grid;grid-template-columns:1fr auto;gap:14px 12px;align-items:start;padding:18px 18px 18px 22px;border-radius:var(--r-l);background:#fff;color:var(--ink);border-left:6px solid var(--red-ink);box-shadow:0 24px 60px rgba(10,30,70,.3);animation:popin .3s ease-out}
+.rbar__t{font-size:16px;line-height:1.45;font-weight:700;padding-top:10px}
+.rbar__act{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:10px}
+
 /* ===== Планшет ===== */
 @media(max-width:1120px){
   .grid{grid-template-columns:repeat(3,minmax(0,1fr))}
@@ -561,10 +566,13 @@ body.lock .toast{bottom:auto;top:calc(16px + env(safe-area-inset-top))}
   .modal__body{padding:4px 18px calc(22px + env(safe-area-inset-bottom))}
   .modal__body h2{font-size:46px}
   .modal__body p{font-size:16px}
+  .rbar{bottom:calc(84px + env(safe-area-inset-bottom));padding:14px 14px 16px 18px}
+  .rbar__t{font-size:15px}
+  .rbar__act .btn{flex:1 1 auto}
 }
 @media(prefers-reduced-motion:reduce){
   html{scroll-behavior:auto}
-  .kv__i,.drawer__panel,.modal__card{animation:none}
+  .kv__i,.drawer__panel,.modal__card,.rbar{animation:none}
   .toast,.btn,.mbar,.hd__details summary::before{transition:none}
 }
 </style>
@@ -937,6 +945,16 @@ body.lock .toast{bottom:auto;top:calc(16px + env(safe-area-inset-top))}
   </div>
 </div>
 
+<!-- Плашка «Заявка не дошла» -->
+<div class="rbar" id="retryBar" role="alert" hidden>
+  <p class="rbar__t" id="retryText"></p>
+  <button class="x" type="button" id="retryClose" aria-label="Скрыть">×</button>
+  <div class="rbar__act">
+    <button class="btn btn--blue" type="button" id="retryBtn">Отправить ещё раз</button>
+    <a class="btn btn--line" href="tel:+78005504183">8&nbsp;800&nbsp;550-41-83</a>
+  </div>
+</div>
+
 <script>
 (function () {
 'use strict';
@@ -953,6 +971,14 @@ var CONFIG = {
   // Свой обработчик на сервере (например, в России): POST, тело — JSON с полями заявки.
   // Если адрес указан, заявки уходят туда, а не через FormSubmit.
   endpoint: '',
+  // FormSubmit бывает очень медленным: в проверке 11.12.2026 он отвечал за 30–66 секунд, хотя письма доходили.
+  // Поэтому окно «Заявка принята» не ждёт ответа дольше этого времени (мс): заявка к этому моменту уже у сервиса.
+  confirmAfter: 5000,
+  // Если сервис ответил ошибкой уже после окна, заявка уходит ещё раз в фоне через эти паузы (мс).
+  // Не прошли и повторы — внизу экрана появляется плашка «Отправить ещё раз» с телефоном.
+  retryDelays: [4000, 15000],
+  // Сколько ждать ответа на одну попытку, прежде чем считать её неудачной (мс)
+  requestTimeout: 110000,
   // Рабочее время менеджеров по Москве: от него зависит текст «свяжется сегодня / в ближайший рабочий день»
   workDays: [1, 2, 3, 4, 5],   // 1 — понедельник … 5 — пятница
   workFrom: 9,
@@ -1394,13 +1420,14 @@ function makeLead(source, f) {
   };
 }
 /* Письмо: поля идут таблицей в том порядке, в котором перечислены */
-function mailFields(L) {
-  var f = {};
-  f._subject = 'Заявка с лендинга для кофеен: ' + L.name + ', ' + L.city + (L.positions ? ', корзина ' + rub(L.total) : '');
+function mailFields(L, attempt) {
+  var f = {}, again = attempt > 1;
+  f._subject = 'Заявка с лендинга для кофеен: ' + L.name + ', ' + L.city + (L.positions ? ', корзина ' + rub(L.total) : '') + (again ? ' (повтор)' : '');
   f._template = 'table';
   f._captcha = 'false';
   if (/^https?:$/.test(location.protocol)) f._url = L.page;
   f['Откуда заявка'] = L.source;
+  if (again) f['Повторная отправка'] = 'попытка ' + attempt + ': сервис не подтвердил прошлую попытку, возможен дубль';
   f['Имя'] = L.name;
   f['Телефон'] = formatPhone(L.phone);
   f['Город'] = L.city;
@@ -1418,11 +1445,18 @@ function mailFields(L) {
   if (u) f['UTM'] = u;
   return f;
 }
-function sendLead(L) {
+function withAttempt(L, attempt) {
+  var o = {};
+  Object.keys(L).forEach(function (k) { o[k] = L[k]; });
+  o.attempt = attempt;
+  return o;
+}
+function sendLead(L, attempt) {
+  attempt = attempt || 1;
   var url = CONFIG.endpoint || (CONFIG.mailer + CONFIG.leadEmail);
-  var body = JSON.stringify(CONFIG.endpoint ? L : mailFields(L));
+  var body = JSON.stringify(CONFIG.endpoint ? withAttempt(L, attempt) : mailFields(L, attempt));
   var ctrl = ('AbortController' in window) ? new AbortController() : null;
-  var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, 20000);
+  var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, CONFIG.requestTimeout);
   return fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: body, signal: ctrl ? ctrl.signal : undefined })
     .then(function (r) {
       clearTimeout(timer);
@@ -1436,6 +1470,71 @@ function sendLead(L) {
         return j;
       });
     }, function (err) { clearTimeout(timer); throw err; });
+}
+/* Доставка заявки.
+   Окно «Заявка принята» показываем, когда сервис подтвердил приём или когда запрос ждёт ответа дольше
+   CONFIG.confirmAfter: заявка уже у сервиса, а он бывает очень медленным.
+   Ошибка до окна — сообщение в форме, данные остаются в полях.
+   Ошибка после окна — повторы в фоне с пометкой «возможен дубль», не прошли и они — плашка внизу экрана. */
+function deliver(L, from, onShown, onEarlyFail) {
+  var shown = false, tries = 0, attempt = from || 0;
+  var timer = setTimeout(show, CONFIG.confirmAfter);
+  function show() { if (!shown) { shown = true; onShown(); } }
+  function run() {
+    attempt++; tries++;
+    sendLead(L, attempt).then(function () { clearTimeout(timer); show(); }, function () {
+      if (!shown) { clearTimeout(timer); onEarlyFail(attempt); return; }
+      if (tries <= CONFIG.retryDelays.length) setTimeout(run, CONFIG.retryDelays[tries - 1]);
+      else failedLater(L, attempt);
+    });
+  }
+  run();
+}
+
+/* ---------- Плашка «Заявка не дошла» ---------- */
+var pending = [];   // недоставленные заявки: только в памяти открытой страницы, на сайте не сохраняются
+var retryHide = null;
+function failedLater(L, attempt) {
+  pending.push({ lead: L, attempt: attempt });
+  if (!$('#doneModal').hidden) closeDone();
+  setRetryBar('fail');
+}
+function setRetryBar(state) {
+  var btn = $('#retryBtn');
+  var texts = {
+    fail: (pending.length > 1 ? 'Заявки не дошли' : 'Заявка не дошла') + ' до менеджера: сервис отправки не ответил. Отправьте ещё раз или позвоните.',
+    sending: 'Отправляем заявку ещё раз…',
+    again: 'Снова не получилось: сервис отправки не отвечает. Попробуйте через пару минут или позвоните.',
+    done: 'Заявка отправлена. Менеджер GFC свяжется с вами ' + contactWhen() + '.'
+  };
+  clearTimeout(retryHide);
+  $('#retryText').textContent = texts[state];
+  btn.hidden = state === 'done';
+  btn.disabled = state === 'sending';
+  btn.textContent = state === 'sending' ? 'Отправляем…' : 'Отправить ещё раз';
+  $('#retryBar').hidden = false;
+  if (state === 'done') retryHide = setTimeout(function () { $('#retryBar').hidden = true; }, 5000);
+}
+function resendPending() {
+  var list = pending, left = list.length, failed = false;
+  if (!left) return;
+  pending = [];
+  setRetryBar('sending');
+  function finish() {
+    if (--left) return;
+    setRetryBar(failed || pending.length ? 'again' : 'done');
+  }
+  list.forEach(function (p) {
+    deliver(p.lead, p.attempt, finish, function (attempt) {
+      pending.push({ lead: p.lead, attempt: attempt });
+      failed = true;
+      finish();
+    });
+  });
+}
+function initRetryBar() {
+  $('#retryBtn').addEventListener('click', resendPending);
+  $('#retryClose').addEventListener('click', function () { clearTimeout(retryHide); $('#retryBar').hidden = true; });
 }
 function setErr(id, msg) {
   var el = document.getElementById(id);
@@ -1492,9 +1591,11 @@ function bindLeadForm(c) {
     if ($(c.hp).value) { leadDone(L); return; }   // бот заполнил скрытое поле — делаем вид, что всё в порядке
     setStatus(c.status, '');
     btn.disabled = true; btn.textContent = 'Отправляем…';
-    sendLead(L).then(function () { leadDone(L); })
-      .catch(function () { setStatus(c.status, 'Заявка не отправилась. Проверьте интернет и нажмите «Отправить заявку» ещё раз или позвоните: 8 800 550-41-83.'); })
-      .then(function () { btn.disabled = false; btn.textContent = 'Отправить заявку'; });
+    function release() { btn.disabled = false; btn.textContent = 'Отправить заявку'; }
+    deliver(L, 0, function () { release(); leadDone(L); }, function () {
+      release();
+      setStatus(c.status, 'Заявка не отправилась. Проверьте интернет и нажмите «Отправить заявку» ещё раз или позвоните: 8 800 550-41-83.');
+    });
   });
   btn.disabled = false;   // без скриптов кнопка выключена: форма не уйдёт по Enter
 }
@@ -1612,6 +1713,7 @@ function init() {
   safe('окно заявки', function () {
     $$('[data-done-close]').forEach(function (x) { x.addEventListener('click', closeDone); });
   });
+  safe('плашка повтора', initRetryBar);
   safe('кнопки заявки', function () {
     $$('[data-interest]').forEach(function (b) { b.addEventListener('click', function (e) { e.preventDefault(); goToForm(b.getAttribute('data-interest')); }); });
   });
